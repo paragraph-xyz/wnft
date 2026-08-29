@@ -2,13 +2,20 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import { getWnft, WnftArgs } from "wnft";
 import { z } from "zod";
 
+const ImageUrlSchema = z
+  .string()
+  .url()
+  .refine((value) => new URL(value).protocol === "https:", {
+    message: "Image URLs must use HTTPS.",
+  });
+
 const QuerySchema = z.object({
   theme: z.union([z.literal("light"), z.literal("dark")]),
-  title: z.string(),
-  featuredImageUrl: z.string().optional(),
-  avatarUrl: z.string().optional(),
-  displayName: z.string(),
-  address: z.string(),
+  title: z.string().min(1).max(200),
+  featuredImageUrl: ImageUrlSchema.optional(),
+  avatarUrl: ImageUrlSchema.optional(),
+  displayName: z.string().min(1).max(120),
+  address: z.string().min(1).max(120),
   accent: z.union([
     z.literal("blue"),
     z.literal("green"),
@@ -25,32 +32,40 @@ const QuerySchema = z.object({
 
 export default async function wnftApi(
   req: NextApiRequest,
-  res: NextApiResponse
+  res: NextApiResponse,
 ) {
+  if (req.method !== "GET") {
+    res.setHeader("Allow", "GET");
+    res.status(405).end();
+    return;
+  }
+
   const parse = QuerySchema.safeParse(req.query);
+  if (!parse.success) {
+    res.status(400).json({ error: "Invalid wnft parameters." });
+    return;
+  }
 
-  if (parse.success) {
-    const args: WnftArgs = {
-      theme: parse.data.theme,
-      title: parse.data.title,
-      featuredImageUrl: parse.data.featuredImageUrl ?? null,
-      avatarUrl: parse.data.avatarUrl ?? null,
-      displayName: parse.data.displayName,
-      address: parse.data.address,
-      accent: parse.data.accent,
-    };
+  const args: WnftArgs = {
+    theme: parse.data.theme,
+    title: parse.data.title,
+    featuredImageUrl: parse.data.featuredImageUrl ?? null,
+    avatarUrl: parse.data.avatarUrl ?? null,
+    displayName: parse.data.displayName,
+    address: parse.data.address,
+    accent: parse.data.accent,
+  };
 
+  try {
     const wnft = await getWnft(args, { size: 1000 });
-    const cacheTime = 31 * 24 * 60 * 60; // 31 days is the max cache time https://vercel.com/docs/concepts/edge-network/caching
+    const cacheTime = 31 * 24 * 60 * 60;
     res.setHeader(
       "Cache-Control",
-      `public, s-maxage=${cacheTime}, stale-while-revalidate=${cacheTime}, must-revalidate, max-age=0`
+      `public, s-maxage=${cacheTime}, stale-while-revalidate=${cacheTime}, must-revalidate, max-age=0`,
     );
     res.setHeader("Content-Type", "image/png");
-    res.status(200).write(wnft);
-    res.end();
-  } else {
-    res.status(500);
-    res.end();
+    res.status(200).send(wnft);
+  } catch {
+    res.status(500).json({ error: "Failed to generate wnft image." });
   }
 }

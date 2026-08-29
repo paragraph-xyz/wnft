@@ -1,4 +1,6 @@
 import fetch from "node-fetch";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import sharp from "sharp";
 
 export type Accent =
@@ -138,6 +140,9 @@ export const avatarImageSize = {
   height: 208,
 } as const;
 
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_REDIRECTS = 3;
+
 export function getTitleSize(args: {
   titleLength: number;
   hasFeaturedImage: boolean;
@@ -158,16 +163,10 @@ export async function getCheckedImageUrl(image: {
   }
 
   try {
-    // check if valid URL
-    new URL(image.url);
-
-    // check if valid image
-    const res = await fetch(image.url);
-    if (!res.ok) {
+    const resBuffer = await fetchPublicImage(image.url);
+    if (!resBuffer) {
       return null;
     }
-
-    const resBuffer = Buffer.from(await res.arrayBuffer());
 
     const buffer = await sharp(resBuffer)
       .resize(image.size.width, image.size.height, {
@@ -177,10 +176,145 @@ export async function getCheckedImageUrl(image: {
       .toFormat("jpeg")
       .toBuffer();
 
-    const base64Image = `data:image/jpeg;base64,${buffer.toString("base64")}`;
-
-    return base64Image;
-  } catch (err) {
+    return `data:image/jpeg;base64,${buffer.toString("base64")}`;
+  } catch {
     return null;
   }
+}
+
+async function fetchPublicImage(
+  rawUrl: string,
+  redirectsRemaining = MAX_IMAGE_REDIRECTS,
+): Promise<Buffer | null> {
+  const url = await validatePublicImageUrl(rawUrl);
+  if (!url) {
+    return null;
+  }
+
+  const response = await fetch(url, { redirect: "manual" });
+  if (response.status >= 300 && response.status < 400) {
+    const location = response.headers.get("location");
+    if (!location || redirectsRemaining === 0) {
+      return null;
+    }
+    return fetchPublicImage(new URL(location, url).toString(), redirectsRemaining - 1);
+  }
+
+  if (!response.ok || !response.body) {
+    return null;
+  }
+
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+    return null;
+  }
+
+  const body = response.body as NodeJS.ReadableStream &
+    AsyncIterable<Uint8Array> & { destroy?: () => void };
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  for await (const chunk of body) {
+    totalBytes += chunk.byteLength;
+    if (totalBytes > MAX_IMAGE_BYTES) {
+      body.destroy?.();
+      return null;
+    }
+    chunks.push(Buffer.from(chunk));
+  }
+
+  return Buffer.concat(chunks);
+}
+
+async function validatePublicImageUrl(rawUrl: string): Promise<string | null> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  if (url.protocol !== "https:" || url.username || url.password) {
+    return null;
+  }
+
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!hostname) {
+    return null;
+  }
+
+  const addressType = isIP(hostname);
+  if (addressType) {
+    return isPrivateAddress(hostname, addressType) ? null : url.toString();
+  }
+
+  try {
+    const addresses = await lookup(hostname, { all: true, verbatim: true });
+    if (
+      addresses.length === 0 ||
+      addresses.some(({ address }) => isPrivateAddress(address, isIP(address)))
+    ) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  return url.toString();
+}
+
+function isPrivateAddress(address: string, addressType: number): boolean {
+  if (addressType === 4) {
+    const octets = address.split(".").map(Number);
+    const [first, second, third] = octets;
+    return (
+      first === 0 ||
+      first === 10 ||
+      first === 127 ||
+      (first === 100 && second >= 64 && second <= 127) ||
+      (first === 169 && second === 254) ||
+      (first === 172 && second >= 16 && second <= 31) ||
+      (first === 192 && second === 0 && third === 0) ||
+      (first === 192 && second === 0 && third === 2) ||
+      (first === 192 && second === 168) ||
+      (first === 198 && second === 18) ||
+      (first === 198 && second === 19) ||
+      (first === 198 && second === 51 && third === 100) ||
+      (first === 203 && second === 0 && third === 113) ||
+      first >= 224
+    );
+  }
+
+  if (addressType === 6) {
+    const normalized = address.toLowerCase();
+    if (normalized.startsWith("::ffff:")) {
+      const mapped = normalized.slice(7);
+      if (isIP(mapped) === 4) {
+        return isPrivateAddress(mapped, 4);
+      }
+
+      const parts = mapped.split(":");
+      if (parts.length === 2 && parts.every((part) => /^[0-9a-f]{1,4}$/.test(part))) {
+        const high = Number.parseInt(parts[0], 16);
+        const low = Number.parseInt(parts[1], 16);
+        const mappedIpv4 = `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+        return isPrivateAddress(mappedIpv4, 4);
+      }
+    }
+
+    return (
+      normalized === "::" ||
+      normalized === "::1" ||
+      normalized.startsWith("fc") ||
+      normalized.startsWith("fd") ||
+      normalized.startsWith("fe8") ||
+      normalized.startsWith("fe9") ||
+      normalized.startsWith("fea") ||
+      normalized.startsWith("feb") ||
+      normalized.startsWith("ff") ||
+      normalized.startsWith("2001:db8:")
+    );
+  }
+
+  return true;
 }
